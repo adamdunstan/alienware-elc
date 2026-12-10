@@ -144,14 +144,24 @@ class ELC:
         self._zone_packets([CMD_DIM, 100 - percent], zones)
 
 
+# Orange, purple and pink are tuned for LEDs: web orange (ffa500) looks yellow.
+COLORS = {
+    "red": "ff0000", "green": "00ff00", "blue": "0000ff",
+    "yellow": "ffff00", "cyan": "00ffff", "magenta": "ff00ff",
+    "white": "ffffff", "orange": "ff6000", "purple": "8000ff",
+    "pink": "ff4080",
+}
+COLOR_ERROR = "colour must be RRGGBB hex or one of: " + ", ".join(COLORS)
+
+
 def parse_rgb(text):
-    text = text.lstrip("#")
+    text = COLORS.get(text.lower(), text).lstrip("#")
     if len(text) != 6:
-        raise argparse.ArgumentTypeError("colour must be RRGGBB hex")
+        raise argparse.ArgumentTypeError(COLOR_ERROR)
     try:
         return bytes.fromhex(text)
     except ValueError:
-        raise argparse.ArgumentTypeError("colour must be RRGGBB hex")
+        raise argparse.ArgumentTypeError(COLOR_ERROR)
 
 
 def parse_percent(text):
@@ -167,8 +177,10 @@ def main():
     ap.add_argument("--debug", action="store_true", help="log every packet")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("info", help="show firmware, platform and zone count")
-    c = sub.add_parser("color", help="set a static colour")
-    c.add_argument("rgb", type=parse_rgb, help="RRGGBB, e.g. ff0000")
+    c = sub.add_parser("color",
+                       help="set a static colour (its zones go to 100%% brightness)")
+    c.add_argument("rgb", type=parse_rgb,
+                   help="RRGGBB hex or a name: " + ", ".join(COLORS))
     c.add_argument("--zone", type=int, action="append",
                    help="zone number (repeatable; default: all zones)")
     c.add_argument("--area", choices=sorted(AREAS), action="append",
@@ -220,6 +232,9 @@ def main():
             if args.save and sorted(set(zones)) != all_zones:
                 sys.exit("--save stores all zones; omit --zone/--area to use it")
             elc.set_color(zones, args.rgb, save=args.save)
+            # The dim level is separate from the colour and cannot be read
+            # back, so after `off` a colour would stay invisible.
+            elc.brightness(zones, 100)
             what = ", ".join(["area " + a for a in areas] +
                              ["zone %d" % z for z in args.zone or []])
             log.info("%s set to %s%s", what or "all zones",

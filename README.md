@@ -22,6 +22,8 @@ can open it without `sudo`.
 ```sh
 ./awelc info                              # firmware, platform, zone count
 ./awelc color ff0000                      # all zones red
+./awelc color orange --area ring          # names: red green blue yellow cyan
+                                          #   magenta white orange purple pink
 ./awelc color 00ff00 --zone 0 --zone 1    # only zones 0 and 1
 ./awelc color ff0000 --area ring          # named area: ring, button, fan (repeatable)
 ./awelc color ff00ff --save               # all zones, and store as power-on default
@@ -31,6 +33,11 @@ can open it without `sudo`.
 ./awelc off --area fan                    # one area off (repeatable)
 ./awelc --debug ...                       # log every packet sent and received
 ```
+
+Colour and brightness are separate settings in the controller, and it cannot
+report the current brightness. `color` therefore sets the zones it changes to
+100% brightness, so a colour set after `off` is visible. To keep zones dimmed,
+run `brightness` again after `color`.
 
 `--save` replaces the controller's stored power-on lighting (the factory
 default is blue: `./awelc color 0000ff --save` to go back to it). The
