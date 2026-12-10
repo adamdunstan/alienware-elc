@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""awelc - control the Alienware AW-ELC case lighting controller (USB 187c:0550).
+
+Protocol ("API v4"), as implemented by OpenRGB's AlienwareController and
+T-Troll's alien-tools: every command is a 33-byte HID output report with no
+report ID, starting 0x03 <command>. hidraw needs a leading 0x00 report number,
+so 34 bytes are written. Replies are fetched with HIDIOCGINPUT (GET_REPORT).
+"""
+
+import argparse
+import fcntl
+import glob
+import logging
+import os
+import sys
+import time
+
+VID, PID = 0x187C, 0x0550
+REPORT_LEN = 33
+
+CMD_REPORT = 0x20
+CMD_USER_ANIM = 0x21
+CMD_SELECT_ZONES = 0x23
+CMD_ADD_ACTION = 0x24
+CMD_DIM = 0x26
+CMD_SET_COLOR = 0x27
+
+REPORT_FIRMWARE = 0x00
+REPORT_CONFIG = 0x02
+
+ANIM_NEW = 0x0001
+ANIM_FINISH_SAVE = 0x0002
+ANIM_REMOVE = 0x0004
+ANIM_DEFAULT = 0x0006
+ANIM_STARTUP = 0x0007
+
+SLOT_SAVED = 0x0061  # stored animation used as default and at power-on
+
+MODE_COLOR = 0x00
+ACTION_DURATION = 0x07D0
+ACTION_TEMPO = 0x00FA
+
+MAX_ZONES_PER_PACKET = 25
+
+# Zone map of the Aurora R16 (platform 0x0810), found by lighting zones and
+# looking at the case. Zones 60-62, 66, 67, 69 and 70 light nothing visible.
+AREAS_PLATFORM = 0x0810
+AREAS = {
+    "ring": list(range(60)),
+    "button": [63, 64, 65],
+    "fan": [68],
+}
+
+log = logging.getLogger("awelc")
+
+
+def hidiocginput(length):
+    """_IOC(_IOC_READ|_IOC_WRITE, 'H', 0x0A, length) from linux/hidraw.h."""
+    return (3 << 30) | (length << 16) | (ord("H") << 8) | 0x0A
+
+
+def find_device():
+    want = "HID_ID=0003:%08X:%08X" % (VID, PID)
+    for node in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        with open(os.path.join(node, "device", "uevent")) as f:
+            if want in f.read().upper():
+                return "/dev/" + os.path.basename(node)
+    return None
+
+
+class ELC:
+    def __init__(self, path):
+        self.path = path
+        self.fd = os.open(path, os.O_RDWR)
+
+    def close(self):
+        os.close(self.fd)
+
+    def xfer(self, payload, delay=0.06):
+        """Send one command and return the controller's 34-byte reply."""
+        data = bytes([0x03]) + bytes(payload)
+        if len(data) > REPORT_LEN:
+            raise ValueError("command longer than %d bytes" % REPORT_LEN)
+        buf = b"\x00" + data.ljust(REPORT_LEN, b"\x00")
+        log.debug("tx %s", buf.hex(" "))
+        os.write(self.fd, buf)
+        time.sleep(delay)
+        reply = bytearray(REPORT_LEN + 1)
+        fcntl.ioctl(self.fd, hidiocginput(len(reply)), reply, True)
+        log.debug("rx %s", reply.hex(" "))
+        if reply[1] != 0x03:
+            raise IOError("controller did not acknowledge command %02x: %s"
+                          % (payload[0], reply.hex(" ")))
+        return reply
+
+    def report(self, sub):
+        return self.xfer([CMD_REPORT, sub])
+
+    def info(self):
+        fw = self.report(REPORT_FIRMWARE)
+        cfg = self.report(REPORT_CONFIG)
+        return {
+            "firmware": "%d.%d.%d" % (fw[4], fw[5], fw[6]),
+            "platform": "0x%04x" % (cfg[4] << 8 | cfg[5]),
+            "zones": cfg[6],
+            "raw_firmware": fw.hex(" "),
+            "raw_config": cfg.hex(" "),
+        }
+
+    def user_anim(self, sub, slot):
+        self.xfer([CMD_USER_ANIM, sub >> 8, sub & 0xFF, slot >> 8, slot & 0xFF,
+                   0, 0], delay=1.0 if sub == ANIM_FINISH_SAVE else 0.06)
+
+    def _zone_packets(self, header, zones):
+        for i in range(0, len(zones), MAX_ZONES_PER_PACKET):
+            chunk = zones[i:i + MAX_ZONES_PER_PACKET]
+            self.xfer(header + [len(chunk) >> 8, len(chunk) & 0xFF] + chunk)
+
+    def select_zones(self, zones):
+        self._zone_packets([CMD_SELECT_ZONES, 0x01], zones)
+
+    def add_color_action(self, rgb):
+        self.xfer([CMD_ADD_ACTION, MODE_COLOR,
+                   ACTION_DURATION >> 8, ACTION_DURATION & 0xFF,
+                   ACTION_TEMPO >> 8, ACTION_TEMPO & 0xFF] + list(rgb))
+
+    def set_color(self, zones, rgb, save=False):
+        # Firmware 1.1.9 (Aurora R16) ignores live animations on slot 0xFFFF;
+        # only the direct set-colour command changes the lights.
+        self._zone_packets([CMD_SET_COLOR] + list(rgb), zones)
+        if save:
+            # The stored slot replaces the whole power-on animation, so main()
+            # only allows --save for all zones.
+            self.user_anim(ANIM_REMOVE, SLOT_SAVED)
+            self.user_anim(ANIM_NEW, SLOT_SAVED)
+            self.select_zones(zones)
+            self.add_color_action(rgb)
+            self.user_anim(ANIM_FINISH_SAVE, SLOT_SAVED)
+            self.user_anim(ANIM_DEFAULT, SLOT_SAVED)
+            self.user_anim(ANIM_STARTUP, SLOT_SAVED)
+
+    def brightness(self, zones, percent):
+        # The controller takes a dim level: 0 = full brightness, 100 = off.
+        self._zone_packets([CMD_DIM, 100 - percent], zones)
+
+
+def parse_rgb(text):
+    text = text.lstrip("#")
+    if len(text) != 6:
+        raise argparse.ArgumentTypeError("colour must be RRGGBB hex")
+    try:
+        return bytes.fromhex(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("colour must be RRGGBB hex")
+
+
+def parse_percent(text):
+    value = int(text)
+    if not 0 <= value <= 100:
+        raise argparse.ArgumentTypeError("brightness must be 0-100")
+    return value
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--device", help="hidraw node (default: auto-detect)")
+    ap.add_argument("--debug", action="store_true", help="log every packet")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("info", help="show firmware, platform and zone count")
+    c = sub.add_parser("color", help="set a static colour")
+    c.add_argument("rgb", type=parse_rgb, help="RRGGBB, e.g. ff0000")
+    c.add_argument("--zone", type=int, action="append",
+                   help="zone number (repeatable; default: all zones)")
+    c.add_argument("--area", choices=sorted(AREAS), action="append",
+                   help="named area (repeatable; Aurora R16 only)")
+    c.add_argument("--save", action="store_true",
+                   help="also store as the power-on default (all zones only)")
+    b = sub.add_parser("brightness", help="set brightness")
+    b.add_argument("percent", type=parse_percent)
+    b.add_argument("--area", choices=sorted(AREAS), action="append",
+                   help="named area (repeatable; default: all zones)")
+    o = sub.add_parser("off", help="brightness 0")
+    o.add_argument("--area", choices=sorted(AREAS), action="append",
+                   help="named area (repeatable; default: all zones)")
+    args = ap.parse_args()
+
+    logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO,
+                        format="%(levelname)s %(message)s")
+
+    path = args.device or find_device()
+    if not path:
+        sys.exit("AW-ELC (%04x:%04x) not found" % (VID, PID))
+    try:
+        elc = ELC(path)
+    except PermissionError:
+        sys.exit("permission denied on %s: install 70-alienware-elc.rules "
+                 "(see README) or run with sudo" % path)
+
+    try:
+        if args.cmd == "info":
+            info = elc.info()
+            print("device:   %s" % path)
+            for key in ("firmware", "platform", "zones",
+                        "raw_firmware", "raw_config"):
+                print("%-9s %s" % (key + ":", info[key]))
+            return
+        cfg = elc.report(REPORT_CONFIG)
+        all_zones = list(range(cfg[6]))
+        areas = getattr(args, "area", None) or []
+        if areas and (cfg[4] << 8 | cfg[5]) != AREAS_PLATFORM:
+            sys.exit("--area knows only the Aurora R16 (platform 0x%04x)"
+                     % AREAS_PLATFORM)
+        area_zones = [z for a in areas for z in AREAS[a]]
+        if args.cmd == "color":
+            picked = (args.zone or []) + area_zones
+            zones = sorted(set(picked)) or all_zones
+            bad = [z for z in zones if z not in all_zones]
+            if bad:
+                sys.exit("zone(s) %s out of range 0-%d" % (bad, len(all_zones) - 1))
+            if args.save and sorted(set(zones)) != all_zones:
+                sys.exit("--save stores all zones; omit --zone/--area to use it")
+            elc.set_color(zones, args.rgb, save=args.save)
+            what = ", ".join(["area " + a for a in areas] +
+                             ["zone %d" % z for z in args.zone or []])
+            log.info("%s set to %s%s", what or "all zones",
+                     args.rgb.hex(), " and saved" if args.save else "")
+        elif args.cmd in ("brightness", "off"):
+            percent = 0 if args.cmd == "off" else args.percent
+            elc.brightness(sorted(set(area_zones)) or all_zones, percent)
+            log.info("%sbrightness %d%%",
+                     "".join("area %s " % a for a in areas), percent)
+    finally:
+        elc.close()
+
+
+if __name__ == "__main__":
+    main()

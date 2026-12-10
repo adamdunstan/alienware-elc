@@ -1,0 +1,2 @@
+# Alienware AW-ELC case lighting controller: let the logged-in desktop user open it.
+KERNEL=="hidraw*", ATTRS{idVendor}=="187c", ATTRS{idProduct}=="0550", TAG+="uaccess"
